@@ -24,6 +24,8 @@ Revision notes (vs. previous version)
   * Certificate ZIP and preview downloads are parallel / cached.
   * Item codes + standard $/ct are filled from Price_List_and_Code.xlsx on save
     (IGI lab-grown -> LCD 5L tier, GIA -> GIA Cert sheet); see "Pricing codes" tab.
+  * Price For stone = $/ct x carat, kept in step automatically; Orders tab allocates customer orders to
+    unassigned stones (one order number -> one stone, enforced in storage).
   * Dead Playwright code and Streamlit-compat fallbacks removed
     (requires a Streamlit version with st.dialog and dataframe selection).
 """
@@ -121,8 +123,9 @@ INVENTORY_COLUMNS = [
     "FGI Item Number", "Date Shipped from India", "For stock or Customer",
     "Production Order #, if for stock", "Current Location/Status",
     "Price Per Carat", "Price For stone", "CERTIFICATE LINK", "Comment",
-    "Video URL", "Video Backup Drive Link",
+    "Video URL", "Image URL", "Video Backup Drive Link",
     "Certificate PDF Backup Drive Link",
+    "Assigned Order #", "Order Status", "Stock Status", "Order Assigned On",
     "Lab", "Status", "Notes", "date_added", "last_updated"
 ]
 
@@ -130,8 +133,9 @@ EDITABLE_COLUMNS = [
     "FGI Item Number", "Date Shipped from India", "For stock or Customer",
     "Production Order #, if for stock", "Current Location/Status",
     "Price Per Carat", "Price For stone", "Comment",
-    "Video URL", "Video Backup Drive Link",
+    "Video URL", "Image URL", "Video Backup Drive Link",
     "Certificate PDF Backup Drive Link",
+    "Assigned Order #", "Order Status", "Stock Status", "Order Assigned On",
 ]
 
 # Fields that, when present, mean a row holds real certificate data
@@ -161,8 +165,13 @@ DB_COLUMN_MAP = {
     "CERTIFICATE LINK": "certificate_link",
     "Comment": "comment",
     "Video URL": "video_url",
+    "Image URL": "image_url",
     "Video Backup Drive Link": "video_backup_drive_link",
     "Certificate PDF Backup Drive Link": "certificate_pdf_backup_drive_link",
+    "Assigned Order #": "assigned_order",
+    "Order Status": "order_status",
+    "Stock Status": "stock_status",
+    "Order Assigned On": "order_assigned_on",
     "Lab": "lab",
     "Status": "status",
     "Notes": "notes",
@@ -177,6 +186,13 @@ CERT_ALLOWED_HOST_SUFFIXES = ("igi.org", "gia.edu", "amazonaws.com")
 MAX_PDF_BYTES = 25 * 1024 * 1024
 MAX_VIDEO_BYTES = 300 * 1024 * 1024
 CARAT_TOLERANCE = 0.12          # ± window used by "~1.5ct" / "about 1.5ct" in search
+
+# Order allocation (see the Orders tab)
+ORDER_COL = "Assigned Order #"
+ORDER_STATUS_ASSIGNED = "Supplied"       # written to "Order Status" when a stone is assigned to an order
+STOCK_STATUS_ASSIGNED = "In Stock"       # written to "Stock Status" (stone stays physically in stock until shipped)
+UNAVAILABLE_WORDS = ("SOLD", "SHIPPED", "DELIVERED", "SUPPLIED", "ALLOCATED", "RESERVED")
+ORDER_CARAT_ABOVE = 0.09                 # an order for 1.50 ct accepts 1.50–1.59 ct stones
 
 FAILURE_STATUSES = {"Not Found", "Parse Error", "Link Ready", "Error", "Unknown Format"}
 
@@ -310,6 +326,22 @@ def df_to_xlsx_bytes(df: pd.DataFrame, sheet_name: str = "Inventory") -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         safe.to_excel(writer, index=False, sheet_name=sheet_name)
+        # clickable hyperlinks for report / video / image links (short label shown, full URL is the link target)
+        from openpyxl.styles import Font
+        ws = writer.sheets[sheet_name]
+        link_font = Font(color="0563C1", underline="single")
+        for ci, col in enumerate(safe.columns, start=1):
+            if col not in LINK_LABELS:
+                continue
+            label = LINK_LABELS[col][0]
+            for ri in range(2, ws.max_row + 1):
+                cell = ws.cell(ri, ci)
+                v = str(cell.value or "").strip()
+                if v.lower().startswith(("http://", "https://")):
+                    cell.hyperlink = v
+                    cell.value = label
+                    cell.font = link_font
+            ws.column_dimensions[ws.cell(1, ci).column_letter].width = 14
     return buf.getvalue()
 
 # -------------------------------------------------
@@ -449,7 +481,7 @@ def merge_row(new: Dict[str, Any], old: Optional[Dict[str, Any]]) -> Optional[Di
         out = dict(new)
         out["date_added"] = out["date_added"] or now
         out["last_updated"] = now
-        _autofill_pricing(out, None)
+        _autofill_derived(out, None)
         return out
 
     old = _normalize_row(old)
@@ -462,7 +494,7 @@ def merge_row(new: Dict[str, Any], old: Optional[Dict[str, Any]]) -> Optional[Di
             if new[col] and new[col] != old[col]:
                 out[col] = new[col]
                 changed = True
-        changed = _autofill_pricing(out, old) or changed
+        changed = _autofill_derived(out, old) or changed
         if not changed:
             return None
         out["last_updated"] = now
@@ -476,7 +508,7 @@ def merge_row(new: Dict[str, Any], old: Optional[Dict[str, Any]]) -> Optional[Di
         if new[col] and new[col] != old[col]:
             out[col] = new[col]
             changed = True
-    changed = _autofill_pricing(out, old) or changed
+    changed = _autofill_derived(out, old) or changed
     if not changed:
         return None
     out["date_added"] = old["date_added"] or new["date_added"] or now
@@ -838,12 +870,20 @@ def update_editable_fields(changes: Changes) -> Dict[str, Any]:
     Write only the changed editable cells. A cell is skipped as a CONFLICT when
     someone else changed it since this table was loaded (current value is
     neither the old nor the new value).
+
+    An order number can sit on ONE stone only: writing "Assigned Order #" is refused if another stone
+    already holds that order (or another stone in the same batch claims it). The order cell is handled
+    first and, if refused, the rest of that stone's changes (status, date) are skipped with it.
     Returns {"updated": n_cells, "conflicts": [(cert, column), ...]}.
     """
     out: Dict[str, Any] = {"updated": 0, "conflicts": []}
     if not changes:
         return out
     now = _now()
+    claimed: Dict[str, str] = {}                              # order number -> stone, within this call
+
+    def ordered(cols):
+        return sorted(cols.items(), key=lambda kv: kv[0] != ORDER_COL)      # order cell first
 
     if use_gsheets():
         import gspread
@@ -852,10 +892,14 @@ def update_editable_fields(changes: Changes) -> Dict[str, Any]:
         existing = _sheets_api_call(lambda: ws.get_all_values())
         idx = _header_index(header)
         rows_by_cert: Dict[str, int] = {}
+        order_owner: Dict[str, str] = {}
         for i, raw in enumerate(existing[1:], start=2):
             c = _cell(raw, idx, "Certificate Number")
             if c:
                 rows_by_cert.setdefault(c, i)
+                o = _cell(raw, idx, ORDER_COL).upper()
+                if o:
+                    order_owner.setdefault(o, c)
         cells, touched = [], set()
         for cert, cols in changes.items():
             ridx = rows_by_cert.get(cert)
@@ -863,13 +907,21 @@ def update_editable_fields(changes: Changes) -> Dict[str, Any]:
                 out["conflicts"].append((cert, "(row no longer exists)"))
                 continue
             raw = existing[ridx - 1]
-            for col, (old, new) in cols.items():
+            for col, (old, new) in ordered(cols):
                 if col not in idx:
                     continue
                 current = _cell(raw, idx, col)
                 if current != old and current != new:
                     out["conflicts"].append((cert, col))
+                    if col == ORDER_COL:
+                        break
                     continue
+                if col == ORDER_COL and new:
+                    holder = order_owner.get(new.upper()) or claimed.get(new.upper())
+                    if holder and holder != cert:
+                        out["conflicts"].append((cert, f"{ORDER_COL} (already on {holder})"))
+                        break
+                    claimed[new.upper()] = cert
                 cells.append(gspread.Cell(ridx, idx[col] + 1, new))
                 touched.add(ridx)
                 out["updated"] += 1
@@ -885,12 +937,23 @@ def update_editable_fields(changes: Changes) -> Dict[str, Any]:
                     out["conflicts"].append((cert, "(row no longer exists)"))
                     continue
                 sets, params = [], {}
-                for col, (old, new) in cols.items():
+                for col, (old, new) in ordered(cols):
                     dbc = DB_COLUMN_MAP[col]            # whitelisted via EDITABLE_COLUMNS
                     current = _s(r[dbc])
                     if current != old and current != new:
                         out["conflicts"].append((cert, col))
+                        if col == ORDER_COL:
+                            break
                         continue
+                    if col == ORDER_COL and new:
+                        row2 = conn.execute(
+                            "SELECT certificate_number FROM inventory WHERE UPPER(assigned_order) = ? "
+                            "AND certificate_number <> ?", (new.upper(), cert)).fetchone()
+                        holder = (row2["certificate_number"] if row2 else None) or claimed.get(new.upper())
+                        if holder and holder != cert:
+                            out["conflicts"].append((cert, f"{ORDER_COL} (already on {holder})"))
+                            break
+                        claimed[new.upper()] = cert
                     sets.append(f"{dbc} = :{dbc}")
                     params[dbc] = new
                     out["updated"] += 1
@@ -902,6 +965,45 @@ def update_editable_fields(changes: Changes) -> Dict[str, Any]:
                     )
     clear_inventory_cache()
     return out
+
+
+def add_derived_changes(changes: Changes, original: pd.DataFrame) -> Changes:
+    """
+    Follow-on edits for the Edit tab, added before saving:
+      * typing a Price Per Carat also sets Price For stone (= $/ct x carat) when that cell is blank or still
+        holds the previous calculation (a hand-typed stone price is left alone);
+      * typing an Assigned Order # also sets Order Status / Stock Status / Order Assigned On when blank;
+      * clearing an Assigned Order # also clears Order Status and Order Assigned On.
+    """
+    if not changes or original is None or original.empty:
+        return changes
+    orig = {_s(r.get("Certificate Number")): r for r in original.to_dict("records")}
+    today = date.today().isoformat()
+    for cert, cols in changes.items():
+        o = orig.get(cert)
+        if o is None:
+            continue
+        if "Price Per Carat" in cols and "Price For stone" not in cols:
+            old_ppc, new_ppc = cols["Price Per Carat"]
+            ct = _parse_carat(o.get("CARAT WEIGHT"))
+            old_stone = _s(o.get("Price For stone"))
+            prev_auto = _stone_price(old_ppc, ct)
+            if not old_stone or (prev_auto and old_stone == prev_auto):
+                new_stone = _stone_price(new_ppc, ct)
+                if new_stone != old_stone:
+                    cols["Price For stone"] = (old_stone, new_stone)
+        if ORDER_COL in cols:
+            _old_o, new_o = cols[ORDER_COL]
+            if new_o:
+                for col, val in (("Order Status", ORDER_STATUS_ASSIGNED), ("Stock Status", STOCK_STATUS_ASSIGNED),
+                                 ("Order Assigned On", today)):
+                    if col not in cols and not _s(o.get(col)):
+                        cols[col] = ("", val)
+            else:
+                for col in ("Order Status", "Order Assigned On"):
+                    if col not in cols and _s(o.get(col)):
+                        cols[col] = (_s(o.get(col)), "")
+    return changes
 
 
 # -------------------------------------------------
@@ -1286,10 +1388,13 @@ def save_video_urls(pairs: List[tuple], try_drive_backup: bool = True) -> Tuple[
             row["Status"] = "Media only"
         row["Certificate Number"] = cert
         row["Lab"] = infer_lab(cert, row.get("Lab") or "")
-        row["Video URL"] = url
-        info = {"Certificate Number": cert, "Video URL": url, "backup": "skipped"}
+        is_image = _is_image_url(url)
+        row["Image URL" if is_image else "Video URL"] = url
+        info = {"Certificate Number": cert, ("Image URL" if is_image else "Video URL"): url, "backup": "skipped"}
 
-        if try_drive_backup and _has_gdrive_folder():
+        if is_image:
+            info["backup"] = "image link saved"
+        elif try_drive_backup and _has_gdrive_folder():
             up = download_and_upload_video_to_drive(cert, url)
             if up.get("success"):
                 row["Video Backup Drive Link"] = up["drive_link"]
@@ -2005,6 +2110,7 @@ SEARCH_COLUMNS = [
     "Process", "FGI Item Number", "Current Location/Status", "For stock or Customer",
     "Comment", "DESCRIPTION", "Lab", "Production Order #, if for stock",
     "CUT", "POLISH", "SYMMETRY", "FLUORESCENCE", "MEASUREMENTS",
+    "Assigned Order #", "Order Status", "Stock Status",
 ]
 
 CLARITY_ORDER = ["FL", "IF", "VVS1", "VVS2", "VS1", "VS2", "SI1", "SI2", "SI3", "I1", "I2", "I3"]
@@ -2119,6 +2225,7 @@ class ParsedQuery:
     labs: List[str] = field(default_factory=list)
     three_ex: bool = False
     has_video: Optional[bool] = None
+    unassigned: Optional[bool] = None
     date_field: str = "date_added"
     date_range: Optional[Tuple[date, date]] = None
     phrases: List[str] = field(default_factory=list)
@@ -2130,7 +2237,7 @@ class ParsedQuery:
     def is_empty(self) -> bool:
         return not any([
             self.certs, self.carat, self.price, self.shapes, self.colors, self.clarities,
-            self.processes, self.labs, self.three_ex, self.has_video is not None, self.date_range,
+            self.processes, self.labs, self.three_ex, self.has_video is not None, self.unassigned is not None, self.date_range,
             self.phrases, self.terms, self.negatives,
         ])
 
@@ -2208,6 +2315,12 @@ def parse_query(query: str) -> ParsedQuery:
             rng = (lo, today)
         if rng:
             _set_date(m.group(1), *rng)
+
+    # --- order allocation: "unassigned" / "available" = no order yet; "assigned" = has an order ---
+    if take(r"\bUNASSIGNED\b|\bAVAILABLE\b"):
+        pq.unassigned = True
+    if take(r"\bASSIGNED\b"):
+        pq.unassigned = False if pq.unassigned is None else pq.unassigned
 
     # --- video flags ---
     if take(r"\bNO\s*VIDEOS?\b|\bWITHOUT\s+VIDEOS?\b|(?<!\S)-VIDEOS?\b"):
@@ -2374,6 +2487,9 @@ def apply_query(df: pd.DataFrame, pq: ParsedQuery) -> pd.DataFrame:
     if pq.three_ex:
         cut_ok = _col(df, "CUT").isin(["EXCELLENT", "IDEAL", ""])      # fancy shapes carry no cut grade
         mask &= (_col(df, "POLISH") == "EXCELLENT") & (_col(df, "SYMMETRY") == "EXCELLENT") & cut_ok
+    if pq.unassigned is not None:
+        free = _col(df, ORDER_COL) == ""
+        mask &= free if pq.unassigned else ~free
     if pq.has_video is not None:
         has = (_col(df, "Video URL") != "") | (_col(df, "Video Backup Drive Link") != "")
         mask &= has if pq.has_video else ~has
@@ -2432,6 +2548,8 @@ def describe_query(pq: ParsedQuery) -> List[str]:
         chips.append("3EX (polish & symmetry Excellent, cut Excellent/Ideal if graded)")
     if pq.has_video is not None:
         chips.append("Has video" if pq.has_video else "No video")
+    if pq.unassigned is not None:
+        chips.append("No order assigned" if pq.unassigned else "Order assigned")
     if pq.date_range:
         label = {v: k for k, v in DATE_FIELDS.items()}.get(pq.date_field, "Added")
         lo, hi = pq.date_range
@@ -2715,6 +2833,8 @@ def stone_shape_key(shape_text: str) -> str:
     t = str(shape_text or "").upper()
     if not t:
         return ""
+    if "DUTCH" in t:
+        return "DUTCH_MARQUISE"
     if "CUSHION" in t:
         # Lab naming: "Square Cushion Modified Brilliant" = Cushion (LU5L);
         #             "Cushion Modified Brilliant" / rectangular / elongated = Elongated Cushion (LEU5L).
@@ -2895,6 +3015,36 @@ def format_price(v: float) -> str:
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 
+def _stone_price(ppc: Any, carat: float) -> str:
+    """Price for the stone = price per carat x carat weight ('' when either is missing)."""
+    p = float(ppc) if isinstance(ppc, (int, float)) else _parse_money(ppc)
+    if p <= 0 or carat <= 0:
+        return ""
+    return format_price(round(p * carat, 2))
+
+
+def _autofill_stone_price(row: Dict[str, str], old: Optional[Dict[str, str]]) -> bool:
+    """
+    Keep "Price For stone" = "Price Per Carat" x carat. Fills a blank cell, and re-calculates a cell that
+    still holds what the previous $/ct x carat produced; a hand-typed stone price is never overwritten.
+    """
+    new_val = _stone_price(row.get("Price Per Carat", ""), _parse_carat(row.get("CARAT WEIGHT", "")))
+    if not new_val:
+        return False
+    cur = row.get("Price For stone", "")
+    prev_auto = _stone_price(old.get("Price Per Carat", ""), _parse_carat(old.get("CARAT WEIGHT", ""))) if old else ""
+    if (not cur or (prev_auto and cur == prev_auto)) and cur != new_val:
+        row["Price For stone"] = new_val
+        return True
+    return False
+
+
+def _autofill_derived(row: Dict[str, str], old: Optional[Dict[str, str]]) -> bool:
+    a = _autofill_pricing(row, old)           # item code + standard $/ct from the price list
+    b = _autofill_stone_price(row, old)       # stone price from whatever $/ct the row now has
+    return a or b
+
+
 def _autofill_pricing(row: Dict[str, str], old: Optional[Dict[str, str]]) -> bool:
     """
     Fill "FGI Item Number" and "Price Per Carat" from the price list. A cell is
@@ -2924,26 +3074,39 @@ def build_pricing_plan(df: pd.DataFrame, overwrite: bool = False) -> pd.DataFram
     rows = []
     for rec in df.to_dict("records"):
         res = derive_pricing(rec, tables)
-        cur_code, cur_price = _s(rec.get("FGI Item Number")), _s(rec.get("Price Per Carat"))
+        cur_code, cur_price, cur_stone = _s(rec.get("FGI Item Number")), _s(rec.get("Price Per Carat")), _s(rec.get("Price For stone"))
+        ct = _parse_carat(rec.get("CARAT WEIGHT"))
         new_price = format_price(res.price) if res.price is not None else ""
-        if not res.code:
-            action, why = "Review", res.reason
-        else:
-            code_ok, price_ok = cur_code == res.code, _parse_money(cur_price) == (res.price or 0) and bool(cur_price)
+        if res.code:
+            code_ok = cur_code == res.code
+            price_ok = bool(cur_price) and _parse_money(cur_price) == (res.price or 0)
             need_code = not cur_code or (overwrite and not code_ok)
             need_price = not cur_price or (overwrite and not price_ok)
-            if need_code or need_price:
-                action, why = "Fill" if not overwrite else "Fill / update", ""
-            elif code_ok and price_ok:
-                action, why = "Up to date", ""
-            else:
-                action, why = "Kept (typed value differs)", ""
+            eff_ppc = res.price if need_price else _parse_money(cur_price)
+        else:
+            code_ok = price_ok = need_code = need_price = False
+            eff_ppc = _parse_money(cur_price)
+        new_stone = _stone_price(eff_ppc, ct)
+        stone_ok = (not new_stone) or (bool(cur_stone) and _parse_money(cur_stone) == _parse_money(new_stone))
+        need_stone = bool(new_stone) and (not cur_stone or (overwrite and not stone_ok))
+
+        why = ""
+        if need_code or need_price or need_stone:
+            action = "Fill" if not overwrite else "Fill / update"
+            if not res.code:
+                why = f"stone price only; {res.reason}"
+        elif res.code and code_ok and price_ok and stone_ok:
+            action = "Up to date"
+        elif res.code:
+            action = "Kept (typed value differs)"
+        else:
+            action, why = "Review", res.reason
         rows.append({
             "Certificate Number": _s(rec.get("Certificate Number")), "Lab": _s(rec.get("Lab")),
             "SHAPE AND CUT": _s(rec.get("SHAPE AND CUT")), "CARAT WEIGHT": _s(rec.get("CARAT WEIGHT")),
             "Grade": "/".join(x for x in (_s(rec.get("COLOR GRADE")), _s(rec.get("CLARITY GRADE"))) if x),
-            "Proposed code": res.code, "Proposed $/ct": new_price,
-            "Current code": cur_code, "Current $/ct": cur_price,
+            "Proposed code": res.code, "Proposed $/ct": new_price, "Proposed stone $": new_stone,
+            "Current code": cur_code, "Current $/ct": cur_price, "Current stone $": cur_stone,
             "Action": action, "Why": why,
         })
     return pd.DataFrame(rows)
@@ -2955,10 +3118,400 @@ def plan_to_changes(plan: pd.DataFrame, overwrite: bool = False) -> Changes:
         if r["Action"] not in ("Fill", "Fill / update"):
             continue
         for col, cur, new in (("FGI Item Number", r["Current code"], r["Proposed code"]),
-                              ("Price Per Carat", r["Current $/ct"], r["Proposed $/ct"])):
+                              ("Price Per Carat", r["Current $/ct"], r["Proposed $/ct"]),
+                              ("Price For stone", r["Current stone $"], r["Proposed stone $"])):
             if new and cur != new and (not cur or overwrite):
                 changes.setdefault(r["Certificate Number"], {})[col] = (cur, new)
     return changes
+
+
+
+# -------------------------------------------------
+# Customer orders -> stone allocation
+#
+#   1. read the order sheet (upload .xlsx/.csv, or a Google Sheet set in secrets [orders])
+#   2. for each open order pick ONE unassigned stone: same shape, carat in [ordered, ordered + 0.09],
+#      same lab, and (optionally) grades that meet or beat the order
+#   3. assign: the order number goes on the stone with Order Status = Supplied, Stock Status = In Stock
+#
+# One order number can sit on only one stone, and a stone carries only one order
+# (enforced both when proposing and, again, when writing - see update_editable_fields).
+# Customer names / e-mails from the order sheet are shown on screen only; they are never stored.
+# -------------------------------------------------
+def _norm_header(h: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(h or "").lower())
+
+
+def _detect_order_columns(header: List[Any]) -> Dict[str, int]:
+    norm = [_norm_header(h) for h in header]
+
+    def first(pred) -> Optional[int]:
+        for i, n in enumerate(norm):
+            if n and pred(n):
+                return i
+        return None
+
+    exact_order = first(lambda n: re.fullmatch(r"order(number|no|num|nr|id)?", n) is not None)
+    found = {
+        "order": exact_order if exact_order is not None
+                 else first(lambda n: n.startswith("order") and not any(x in n for x in ("date", "status", "total"))),
+        "date": first(lambda n: n == "date" or n.startswith("orderdate") or n == "created"),
+        "retailer": first(lambda n: "retailer" in n or n in ("store", "customerstore")),
+        "carat": first(lambda n: n in ("carat", "carats", "ct", "cts") or n.startswith("carat")),
+        "shape": first(lambda n: n == "shape" or n.startswith("shape")),
+        "grades": first(lambda n: "clarity" in n and ("color" in n or "colour" in n)),
+        "measure": first(lambda n: n.startswith("measure")),
+        "lab": first(lambda n: n == "lab" or (n.startswith("lab") and "grown" not in n)),
+        "customer": first(lambda n: n.startswith("customername") or n == "customer"),
+        "email": first(lambda n: "email" in n),
+        "status": first(lambda n: n in ("supplied", "orderstatus", "fulfilled", "fulfillment", "status")),
+    }
+    return {k: v for k, v in found.items() if v is not None}
+
+
+def parse_order_grades(text: Any) -> Tuple[str, str, Optional[int]]:
+    """
+    'F / VS2 / Excellent' -> ('F', 'VS2', 4);  'DEF VS Very Good' -> ('F', 'VS2', 3).
+    Ranges and groups use the lowest acceptable grade ('D-F' / 'DEF' -> F, 'VS' -> VS2); a dash means no requirement.
+    """
+    t = re.sub(r"\s+", " ", str(text or "").upper().replace("—", " ").replace("–", " ")).strip()
+    colour = ""
+    for tok in re.findall(r"(?<![A-Z0-9])([D-Z]{2,4})(?![A-Z0-9])", t):          # trade group such as DEF / GH
+        if all(ord(tok[i + 1]) - ord(tok[i]) == 1 for i in range(len(tok) - 1)):
+            colour = tok[-1]
+            break
+    if not colour:
+        letters = re.findall(r"(?<![A-Z0-9])[D-Z](?![A-Z0-9])", t)
+        colour = max(letters) if letters else ""
+    clar = re.findall(r"(?<![A-Z0-9])(FL|IF|VVS[12]?|VS[12]?|SI[123]?|I[123])(?![A-Z0-9])", t)
+    clarity = max((_expand_clarity(c)[-1] for c in clar), key=_GIA_CLARITY_ORDER.index) if clar else ""
+    cuts = re.findall(r"VERY GOOD|GOOD|EXCELLENT|IDEAL|FAIR|POOR", t)
+    cut_rank = min(_CUT_RANK[c] for c in cuts) if cuts else None
+    return colour, clarity, cut_rank
+
+
+def parse_orders_table(values: List[List[Any]]) -> Tuple[Optional[pd.DataFrame], Dict[str, Any]]:
+    """Find the header row (needs Order number + Carat + Shape) and turn the rows below into orders."""
+    cols: Dict[str, int] = {}
+    hr = -1
+    for i in range(min(len(values), 15)):
+        found = _detect_order_columns(values[i])
+        if {"order", "carat", "shape"} <= set(found):
+            cols, hr = found, i
+            break
+    if hr < 0:
+        return None, {}
+    header = values[hr]
+    last_known = max(cols.values())
+
+    def get(row, key):
+        i = cols.get(key)
+        return str(row[i]).strip() if i is not None and i < len(row) and row[i] is not None else ""
+
+    cert_re = r"LG\d{8,12}|\d{8,13}"
+    recs, seen, dups = [], set(), 0
+    for row in values[hr + 1:]:
+        order = get(row, "order")
+        if not order:
+            continue
+        if order.upper() in seen:
+            dups += 1
+            continue
+        seen.add(order.upper())
+        lab_text, grades_text = get(row, "lab"), get(row, "grades")
+        retailer = re.sub(r"\s*\n\s*", " ", get(row, "retailer")).strip(" —-")
+        customer = get(row, "customer")
+        # a certificate the order already names: "GIA 1553609857" in the Lab column, or typed in an unlabelled column
+        m = re.search(rf"(?<![A-Z0-9])({cert_re})(?![A-Z0-9])", lab_text.upper())
+        named = m.group(1) if m else ""
+        if not named:
+            for j in range(last_known + 1, len(row)):
+                if j < len(header) and str(header[j] or "").strip():
+                    continue                                             # a labelled column (phone, notes...) is not a certificate
+                v = str(row[j]).strip().upper() if row[j] is not None else ""
+                if re.fullmatch(cert_re, v):
+                    named = v
+                    break
+        colour, clarity, cut_rank = parse_order_grades(grades_text)
+        lab_m = re.search(r"\b(IGI|GIA)\b", lab_text.upper())
+        no_stone = ("CUSTOMER SUPPLIED" in re.sub(r"\s+", " ", grades_text.upper())
+                    or re.search(r"NO CERT|\bBOM\b", lab_text.upper()) is not None)
+        dt = pd.to_datetime(get(row, "date"), errors="coerce")
+        recs.append({
+            "Order": order,
+            "Date": dt.date() if pd.notna(dt) else None,
+            "Retailer": retailer,
+            "Customer": customer,
+            "Carat": _parse_carat(get(row, "carat")),
+            "Shape": re.sub(r"[_\s]+", " ", get(row, "shape")).upper().strip(),
+            "Colour": colour, "Clarity": clarity, "CutRank": cut_rank,
+            "Lab": "" if no_stone else (lab_m.group(1) if lab_m else ""),
+            "NamedCert": named,
+            "NoStone": no_stone,
+            "IsTest": re.search(r"\bTEST\b", f"{retailer} {customer}".upper()) is not None,
+            "Measurements": re.sub(r"\s+", " ", get(row, "measure")),
+            "SheetStatus": get(row, "status"),
+        })
+    info = {"header_row": hr + 1, "columns": {k: str(header[i]) for k, i in cols.items()}, "duplicates": dups}
+    return pd.DataFrame(recs), info
+
+
+def read_order_upload(uploaded) -> Tuple[Optional[pd.DataFrame], Dict[str, Any], str]:
+    name, data = (uploaded.name or "").lower(), uploaded.getvalue()
+    try:
+        if name.endswith((".xlsx", ".xlsm")):
+            sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=str)
+        else:
+            sheets = {"csv": pd.read_csv(io.BytesIO(data), header=None, dtype=str, keep_default_na=False,
+                                         encoding_errors="replace")}
+    except Exception as e:
+        return None, {}, f"Could not read the file: {str(e)[:200]}"
+    for sheet_name, raw in sheets.items():
+        df, info = parse_orders_table(raw.fillna("").astype(str).values.tolist())
+        if df is not None and not df.empty:
+            info["sheet"] = sheet_name
+            info["ignored_sheets"] = [n for n in sheets if n != sheet_name]
+            return df, info, ""
+    return None, {}, "No header row with Order number, Carat and Shape columns was found."
+
+
+def _orders_gsheet_config() -> Optional[Dict[str, Any]]:
+    try:
+        cfg = dict(st.secrets.get("orders", {}))
+    except Exception:
+        return None
+    return cfg if cfg.get("spreadsheet_id") else None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _orders_gsheet_values(spreadsheet_id: str, worksheet_name: str) -> List[List[str]]:
+    sh = _get_gspread_client().open_by_key(spreadsheet_id)
+    ws = sh.worksheet(worksheet_name) if worksheet_name else sh.sheet1
+    return _sheets_api_call(lambda: ws.get_all_values())
+
+
+def read_orders_gsheet() -> Tuple[Optional[pd.DataFrame], Dict[str, Any], str]:
+    cfg = _orders_gsheet_config()
+    if not cfg:
+        return None, {}, "No [orders] spreadsheet_id in secrets."
+    try:
+        df, info = parse_orders_table(_orders_gsheet_values(cfg["spreadsheet_id"], cfg.get("worksheet_name", "")))
+    except Exception as e:
+        logger.exception("Order sheet read failed")
+        return None, {}, f"Could not read the order Google Sheet: {str(e)[:200]}"
+    if df is None or df.empty:
+        return None, {}, "No header row with Order number, Carat and Shape columns was found."
+    return df, info, ""
+
+
+def order_shape_keys(text: str) -> set:
+    k = stone_shape_key(text)
+    if k == "CUSHION_UNCLEAR":
+        return {"CUSHION", "ELONGATED_CUSHION"}      # an order for a plain "Cushion" accepts either style
+    return {k} if k else set()
+
+
+def available_stones(inv: pd.DataFrame) -> pd.DataFrame:
+    """Stones that can still be given to an order: no order yet, not sold/shipped, and not earmarked for a customer."""
+    if inv is None or inv.empty:
+        return inv
+    cust = _col(inv, "For stock or Customer")
+    status = _col(inv, "Current Location/Status") + " " + _col(inv, "Order Status")
+    earmarked = ~((cust == "") | cust.str.contains("STOCK", regex=False))
+    gone = status.str.contains("|".join(UNAVAILABLE_WORDS), regex=True)
+    return inv[(_col(inv, ORDER_COL) == "") & ~earmarked & ~gone]
+
+
+def _prep_stone(rec: Dict[str, Any]) -> Dict[str, Any]:
+    shape = stone_shape_key(rec.get("SHAPE AND CUT", ""))
+    colour = _s(rec.get("COLOR GRADE")).upper()
+    clarity = _s(rec.get("CLARITY GRADE")).upper().replace(" ", "")
+    grade = "/".join(x for x in (_s(rec.get("COLOR GRADE")), _s(rec.get("CLARITY GRADE"))) if x)
+    return {
+        "cert": _s(rec.get("Certificate Number")),
+        "ct": _parse_carat(rec.get("CARAT WEIGHT")),
+        "keys": {"CUSHION", "ELONGATED_CUSHION"} if shape == "CUSHION_UNCLEAR" else ({shape} if shape else set()),
+        "lab": infer_lab(_s(rec.get("Certificate Number")), _s(rec.get("Lab"))),
+        "colour": colour if re.fullmatch(r"[D-Z]", colour) else "",
+        "clarity": clarity if clarity in _GIA_CLARITY_ORDER else "",
+        "cut_rank": _effective_cut_rank(_s(rec.get("CUT")).upper(), _s(rec.get("POLISH")).upper(), _s(rec.get("SYMMETRY")).upper()),
+        "added": _s(rec.get("date_added")),
+        "text": f"{_s(rec.get('CARAT WEIGHT'))} · {_s(rec.get('SHAPE AND CUT'))} · {grade}"
+                + (f" · {_s(rec.get('CUT'))}" if _s(rec.get("CUT")) else ""),
+    }
+
+
+def _meets(stone: Dict[str, Any], colour: str, clarity: str, cut_rank: Optional[int]) -> bool:
+    if colour and not (stone["colour"] and stone["colour"] <= colour):
+        return False
+    if clarity and not (stone["clarity"] and _GIA_CLARITY_ORDER.index(stone["clarity"]) <= _GIA_CLARITY_ORDER.index(clarity)):
+        return False
+    if cut_rank is not None and not (stone["cut_rank"] is not None and stone["cut_rank"] >= cut_rank):
+        return False
+    return True
+
+
+def _surplus(stone: Dict[str, Any], colour: str, clarity: str, cut_rank: Optional[int]) -> int:
+    """How many notches better than ordered (0 = exactly as ordered) - used to prefer the closest stone."""
+    n = 0
+    if colour and stone["colour"]:
+        n += ord(colour) - ord(stone["colour"])
+    if clarity and stone["clarity"]:
+        n += _GIA_CLARITY_ORDER.index(clarity) - _GIA_CLARITY_ORDER.index(stone["clarity"])
+    if cut_rank is not None and stone["cut_rank"] is not None:
+        n += stone["cut_rank"] - cut_rank
+    return max(n, 0)
+
+
+def _ordered_text(o: Dict[str, Any]) -> str:
+    g = "/".join(x for x in (o["Colour"], o["Clarity"], _CUT_NAME.get(o["CutRank"], "")) if x)
+    carat = f"{o['Carat']:.2f} ct" if o["Carat"] > 0 else ""
+    return " · ".join(x for x in (carat, o["Shape"].title(), g, o["Lab"]) if x)
+
+
+def propose_assignments(
+    orders: pd.DataFrame, inventory: pd.DataFrame, *, require_grades: bool = True,
+    carat_below: float = 0.0, carat_above: float = ORDER_CARAT_ABOVE, require_lab: bool = True,
+    skip_tests: bool = True,
+) -> pd.DataFrame:
+    """
+    One row per order. Status is one of:
+      Proposed          a stone was found (the Stone column)
+      No match          nothing suitable (see Reason)
+      Already supplied  the order number is already on a stone
+      Skipped           test order, or a customer-supplied / no-cert centre stone (nothing to allocate)
+    An order that names a certificate ("GIA 1553609857") is matched to exactly that certificate; other orders
+    take the closest unassigned stone. Orders are served oldest first; a stone goes to at most one order.
+    """
+    inv = inventory if inventory is not None else pd.DataFrame(columns=INVENTORY_COLUMNS)
+    held: Dict[str, str] = {}
+    inv_by_cert: Dict[str, Dict[str, Any]] = {}
+    if not inv.empty:
+        for r in inv.to_dict("records"):
+            inv_by_cert[_s(r["Certificate Number"]).upper()] = r
+            if _s(r.get(ORDER_COL)):
+                held.setdefault(_s(r[ORDER_COL]).upper(), _s(r["Certificate Number"]))
+    pool = [_prep_stone(r) for r in available_stones(inv).to_dict("records")] if not inv.empty else []
+    free_certs = {s["cert"].upper() for s in pool}
+    taken: set = set()
+    reserved = {
+        str(o.get("NamedCert") or "").upper() for o in orders.to_dict("records")
+        if o.get("NamedCert") and not o.get("NoStone") and not (skip_tests and o.get("IsTest"))
+    }
+    pool = [s for s in pool if s["cert"].upper() not in reserved]       # kept for the order that names them
+
+    od = orders.copy()
+    od["_k"] = od["Date"].map(lambda d: d.toordinal() if d else 10 ** 9)
+    od = od.sort_values("_k", kind="stable")
+    out = []
+    for o in od.to_dict("records"):
+        cr = o.get("CutRank")            # pandas turns "no cut requirement" into NaN; treat that as None
+        o["CutRank"] = None if cr is None or (isinstance(cr, float) and math.isnan(cr)) else int(cr)
+        row = {"Assign": False, "Order": o["Order"], "Date": o["Date"].isoformat() if o["Date"] else "",
+               "Retailer": o["Retailer"], "Customer": o["Customer"], "Ordered": _ordered_text(o),
+               "Status": "", "Stone": "", "Stone details": "", "Reason": ""}
+        sheet_done = re.search(r"SUPPLIED|SHIPPED|FULFILLED|DONE|COMPLETE", str(o["SheetStatus"]).upper())
+        named = str(o.get("NamedCert") or "").upper()
+        if o["Order"].upper() in held:
+            row.update(Status="Already supplied", Stone=held[o["Order"].upper()])
+        elif sheet_done:
+            row.update(Status="Already supplied", Reason=f"marked '{o['SheetStatus']}' in the order sheet")
+        elif skip_tests and o.get("IsTest"):
+            row.update(Status="Skipped", Reason="Test order")
+        elif o.get("NoStone"):
+            row.update(Status="Skipped", Reason="Customer-supplied / no cert (centre stone not from inventory)")
+        elif named:
+            rec = inv_by_cert.get(named)
+            keys = order_shape_keys(o["Shape"])
+            if rec is None:
+                row.update(Status="No match", Reason=f"Certificate {named} is not in inventory")
+            else:
+                st_ = _prep_stone(rec)
+                if _s(rec.get(ORDER_COL)):
+                    why = f"Certificate {named} is already assigned to order {_s(rec[ORDER_COL])}"
+                elif named not in free_certs:
+                    why = f"Certificate {named} is not available (marked for a customer, or sold/shipped)"
+                elif st_["cert"] in taken:
+                    why = f"Certificate {named} was already proposed to an earlier order"
+                elif keys and not (st_["keys"] & keys):
+                    why = f"Certificate {named} is a {_s(rec.get('SHAPE AND CUT'))}, the order says {o['Shape'].title()}"
+                elif o["Carat"] > 0 and not (o["Carat"] - 0.05 <= st_["ct"] <= o["Carat"] + carat_above + 1e-6):
+                    why = f"Certificate {named} is {st_['ct']:.2f} ct, the order says {o['Carat']:.2f} ct"
+                else:
+                    why = ""
+                if why:
+                    row.update(Status="No match", Reason=why)
+                else:
+                    taken.add(st_["cert"])
+                    row.update({"Assign": True, "Status": "Proposed", "Stone": st_["cert"],
+                                "Stone details": st_["text"], "Reason": "certificate named in the order"})
+        elif o["Carat"] <= 0:
+            row.update(Status="No match", Reason="No carat weight in the order")
+        else:
+            keys = order_shape_keys(o["Shape"])
+            lo, hi = o["Carat"] - carat_below - 1e-6, o["Carat"] + carat_above + 1e-6
+            s1 = [s for s in pool if s["keys"] & keys] if keys else []
+            s2 = [s for s in s1 if lo <= s["ct"] <= hi]
+            s3 = [s for s in s2 if not (require_lab and o["Lab"]) or s["lab"] == o["Lab"]]
+            s4 = [s for s in s3 if not require_grades or _meets(s, o["Colour"], o["Clarity"], o["CutRank"])]
+            free = [s for s in s4 if s["cert"] not in taken]
+            if free:
+                best = min(free, key=lambda s: (s["ct"] - o["Carat"], _surplus(s, o["Colour"], o["Clarity"], o["CutRank"]), s["added"]))
+                taken.add(best["cert"])
+                row.update({"Assign": True, "Status": "Proposed", "Stone": best["cert"], "Stone details": best["text"]})
+            else:
+                if not keys:
+                    why = f"Shape '{o['Shape'].title()}' not recognised"
+                elif not s1:
+                    why = f"No unassigned {o['Shape'].title()} stones"
+                elif not s2:
+                    why = f"No unassigned {o['Shape'].title()} between {max(lo, 0):.2f} and {hi:.2f} ct"
+                elif not s3:
+                    why = f"No {o['Lab']} stones of that shape and size"
+                elif not s4:
+                    why = f"{len(s3)} stone(s) of that shape/size, none meets the ordered grades"
+                else:
+                    why = "Matching stones were already proposed to earlier orders"
+                row.update(Status="No match", Reason=why)
+        out.append(row)
+    return pd.DataFrame(out)
+
+
+def assign_orders(pairs: List[Tuple[str, str]]) -> Dict[str, Any]:
+    """
+    Give each stone its order: Assigned Order #, Order Status (Supplied), Stock Status (In Stock), Order Assigned On.
+    Re-checks against fresh data, so an order or a stone that was taken meanwhile is skipped, never doubled up.
+    Returns {"assigned": n, "skipped": [(order, cert, why)], "conflicts": [...]}.
+    """
+    clear_inventory_cache()
+    inv = load_all_inventory()
+    by_cert = {_s(r["Certificate Number"]): r for r in inv.to_dict("records")} if not inv.empty else {}
+    used = {_s(r[ORDER_COL]).upper(): _s(r["Certificate Number"]) for r in by_cert.values() if _s(r[ORDER_COL])}
+    today = date.today().isoformat()
+    changes: Changes = {}
+    skipped: List[Tuple[str, str, str]] = []
+    for order, cert in pairs:
+        order, cert = _s(order), _s(cert)
+        row = by_cert.get(cert)
+        if row is None:
+            skipped.append((order, cert, "stone not found"))
+        elif _s(row[ORDER_COL]):
+            skipped.append((order, cert, f"stone already has order {_s(row[ORDER_COL])}"))
+        elif order.upper() in used:
+            skipped.append((order, cert, f"order already assigned to {used[order.upper()]}"))
+        elif cert in changes:
+            skipped.append((order, cert, "stone already given to another order in this batch"))
+        else:
+            changes[cert] = {
+                ORDER_COL: ("", order),
+                "Order Status": (_s(row["Order Status"]), ORDER_STATUS_ASSIGNED),
+                "Stock Status": (_s(row["Stock Status"]), STOCK_STATUS_ASSIGNED),
+                "Order Assigned On": (_s(row["Order Assigned On"]), today),
+            }
+            used[order.upper()] = cert
+    res = update_editable_fields(changes) if changes else {"updated": 0, "conflicts": []}
+    refused = {c for c, col in res["conflicts"] if str(col).startswith(ORDER_COL)}
+    return {"assigned": len(changes) - len(refused), "skipped": skipped, "conflicts": res["conflicts"]}
 
 
 # -------------------------------------------------
@@ -2975,6 +3528,30 @@ def fetch_item(item_type: str, value: str) -> Dict[str, Any]:
     data["Status"] = "Unknown Format"
     data["Notes"] = "Could not determine if IGI or GIA"
     return data
+
+
+# Link columns are shown as clickable hyperlinks (short label instead of the long URL)
+LINK_LABELS = {
+    "CERTIFICATE LINK": ("Report", "Open report"),
+    "Video URL": ("Video", "Watch video"),
+    "Image URL": ("Image", "View image"),
+    "Video Backup Drive Link": ("Video copy", "Open video copy"),
+    "Certificate PDF Backup Drive Link": ("PDF copy", "Open PDF copy"),
+}
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")
+
+
+def link_columns_config(columns) -> Dict[str, Any]:
+    """st.column_config entries that turn the URL columns present in a table into hyperlinks."""
+    cols = set(columns)
+    return {
+        col: st.column_config.LinkColumn(label, display_text=text, width="small")
+        for col, (label, text) in LINK_LABELS.items() if col in cols
+    }
+
+
+def _is_image_url(url: str) -> bool:
+    return urlparse(str(url).strip()).path.lower().endswith(_IMAGE_EXTS)
 
 
 def _clean_url(v: Any) -> str:
@@ -3001,12 +3578,13 @@ with st.sidebar:
     st.metric("Added today", count_added_today(_stats_df))
     st.caption("Storage: Google Sheets" if use_gsheets() else "Storage: local SQLite (not shared)")
 
-tab_add, tab_all, tab_edit, tab_video, tab_price = st.tabs([
+tab_add, tab_all, tab_edit, tab_video, tab_price, tab_orders = st.tabs([
     "Add certificates",
     "Inventory",
     "Edit records",
     "Media links",
     "Pricing codes",
+    "Orders",
 ])
 
 # =========================================================
@@ -3115,7 +3693,7 @@ with tab_add:
         m4.metric("Added today", count_added_today())
         ev_new = st.dataframe(
             _batch, hide_index=True, on_select="rerun", selection_mode="single-row",
-            key="batch_table_select", **_STRETCH,
+            key="batch_table_select", column_config=link_columns_config(_batch.columns) or None, **_STRETCH,
         )
         maybe_open_preview("batch_preview_cert", ev_new.selection.rows if ev_new else [], _batch)
 
@@ -3182,11 +3760,10 @@ with tab_all:
 
     list_cols = [c for c in INVENTORY_COLUMNS if c in view.columns]
     display_df = view[list_cols].copy() if list_cols else view.copy()
-    col_config = {}
-    for url_col in ("CERTIFICATE LINK", "Video URL", "Video Backup Drive Link", "Certificate PDF Backup Drive Link"):
+    for url_col in LINK_LABELS:
         if url_col in display_df.columns:
-            display_df[url_col] = display_df[url_col].map(_clean_url)
-            col_config[url_col] = st.column_config.TextColumn(url_col, width="medium")
+            display_df[url_col] = display_df[url_col].map(_clean_url)       # blank anything that is not an http(s) link
+    col_config = link_columns_config(display_df.columns)
 
     render_inventory_subtotals(view, title=f"{len(view)}/{len(df_all)} shown")
     if view.empty:
@@ -3288,14 +3865,18 @@ with tab_edit:
                 "CARAT WEIGHT": st.column_config.TextColumn(disabled=True, width="small"),
                 "COLOR GRADE": st.column_config.TextColumn(disabled=True, width="small"),
                 "CLARITY GRADE": st.column_config.TextColumn(disabled=True, width="small"),
+                **link_columns_config(df_view.columns),
             },
             **_STRETCH,
         )
 
-        changes = compute_edit_changes(df_view, edited)
+        changes = add_derived_changes(compute_edit_changes(df_view, edited), df_view)
         n_cells = sum(len(v) for v in changes.values())
         if n_cells:
-            st.caption(f"{n_cells} unsaved cell change(s) in {len(changes)} row(s).")
+            st.caption(
+                f"{n_cells} unsaved cell change(s) in {len(changes)} row(s) — includes automatic updates: "
+                "stone price from $/ct × carat, and order status when an order number is set."
+            )
 
         if save_clicked:
             if not changes:
@@ -3330,7 +3911,7 @@ with tab_edit:
 with tab_video:
     video_text = st.text_area(
         "Certificate number and media URL", value="", height=180,
-        placeholder="One pair per line: certificate number, then URL (tab or space separated)",
+        placeholder="One pair per line: certificate number, then a video or image URL (tab or space separated)",
         key="video_bulk_input",
     )
     try_backup = st.checkbox("Upload direct video files to linked storage", value=False)
@@ -3352,7 +3933,8 @@ with tab_video:
                     results, upsert_res = [], {"warning": str(e)}
             report_upsert(upsert_res)
             if results:
-                st.dataframe(pd.DataFrame(results), hide_index=True, **_STRETCH)
+                _mres = pd.DataFrame(results)
+                st.dataframe(_mres, hide_index=True, column_config=link_columns_config(_mres.columns) or None, **_STRETCH)
 
 # =========================================================
 # TAB 5 – Item codes & standard prices from the price list
@@ -3435,5 +4017,131 @@ with tab_price:
                         file_name=f"Pricing_review_{date.today().isoformat()}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", **_STRETCH,
                     )
+
+# =========================================================
+# TAB 6 – Customer orders -> stones
+# =========================================================
+with tab_orders:
+    _oflash = st.session_state.pop("orders_flash", None)
+    if _oflash:
+        getattr(st, _oflash[0])(_oflash[1])
+
+    st.caption(
+        "Match open customer orders to stones that are not used yet: same shape, carat from the ordered size up to "
+        f"+{ORDER_CARAT_ABOVE:.2f} ct, same lab. Assigning puts the order number on the stone and marks it "
+        f"{ORDER_STATUS_ASSIGNED} / {STOCK_STATUS_ASSIGNED}. An order number can only ever sit on one stone."
+    )
+    _gs_cfg = _orders_gsheet_config()
+    _src = "Upload order sheet"
+    if _gs_cfg:
+        _src = st.radio("Order source", ["Upload order sheet", "Shared Google Sheet"], horizontal=True, key="orders_src")
+    _orders, _oinfo, _oerr = None, {}, ""
+    if _src == "Upload order sheet":
+        _up = st.file_uploader("Order sheet (.xlsx or .csv)", type=["xlsx", "xlsm", "csv"], key="orders_upload")
+        if _up:
+            _orders, _oinfo, _oerr = read_order_upload(_up)
+    else:
+        _orders, _oinfo, _oerr = read_orders_gsheet()
+    if _oerr:
+        st.error(_oerr)
+
+    if _orders is not None:
+        with st.expander("Columns detected in the order sheet"):
+            st.dataframe(pd.DataFrame([{"Field": k, "Sheet column": v} for k, v in _oinfo["columns"].items()]),
+                         hide_index=True, **_STRETCH)
+        o1, o2, o3, o4, o5 = st.columns(5)
+        with o1:
+            _req_grades = st.checkbox("Grades must meet the order", value=True, key="orders_grades",
+                                      help="Stone colour/clarity/cut must be the same as or better than ordered (e.g. F / VS2 / Excellent).")
+        with o2:
+            _above = st.number_input("Carat above ordered", min_value=0.0, max_value=1.0, value=ORDER_CARAT_ABOVE,
+                                     step=0.01, key="orders_above", help="1.50 ct ordered + 0.09 accepts 1.50–1.59 ct")
+        with o3:
+            _below = st.number_input("Carat below ordered", min_value=0.0, max_value=1.0, value=0.0,
+                                     step=0.01, key="orders_below")
+        with o4:
+            _req_lab = st.checkbox("Same lab as ordered", value=True, key="orders_lab")
+        with o5:
+            _skip_tests = st.checkbox("Skip test orders", value=True, key="orders_skip_tests",
+                                      help="Orders whose retailer or customer name contains 'TEST' (e.g. 'Kay — Test Store').")
+
+        _plan_o = propose_assignments(_orders, load_all_inventory(), require_grades=_req_grades,
+                                      carat_below=_below, carat_above=_above, require_lab=_req_lab,
+                                      skip_tests=_skip_tests)
+        _cnt = _plan_o["Status"].value_counts()
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Orders", len(_plan_o))
+        m2.metric("Proposed", int(_cnt.get("Proposed", 0)))
+        m3.metric("No match", int(_cnt.get("No match", 0)))
+        m4.metric("Already supplied", int(_cnt.get("Already supplied", 0)))
+        m5.metric("Skipped", int(_cnt.get("Skipped", 0)))
+        _notes = []
+        if _oinfo.get("sheet"):
+            _notes.append(f"Read sheet '{_oinfo['sheet']}'")
+        if _oinfo.get("ignored_sheets"):
+            _notes.append("not used: " + ", ".join(map(str, _oinfo["ignored_sheets"])))
+        if _oinfo.get("duplicates"):
+            _notes.append(f"{_oinfo['duplicates']} duplicate order row(s) ignored")
+        if _notes:
+            st.caption(" · ".join(_notes))
+
+        _oshow = st.selectbox("Show", ["Open orders", "Proposed", "No match", "Skipped", "Already supplied", "All"], key="orders_show")
+        _omask = {
+            "Open orders": _plan_o["Status"].isin(["Proposed", "No match"]),
+            "Proposed": _plan_o["Status"] == "Proposed",
+            "No match": _plan_o["Status"] == "No match",
+            "Skipped": _plan_o["Status"] == "Skipped",
+            "Already supplied": _plan_o["Status"] == "Already supplied",
+            "All": pd.Series(True, index=_plan_o.index),
+        }[_oshow]
+        _oview = _plan_o[_omask].reset_index(drop=True)
+        _okey = f"orders_editor_{st.session_state.get('orders_gen', 0)}_{abs(hash((_oshow, _req_grades, _above, _below, _req_lab, len(_plan_o))))}"
+        _oedit = st.data_editor(
+            _oview, hide_index=True, height=420, key=_okey,
+            disabled=[c for c in _oview.columns if c != "Assign"],
+            column_config={"Assign": st.column_config.CheckboxColumn("Assign", default=False)},
+            **_STRETCH,
+        )
+        _pairs = [(r["Order"], r["Stone"]) for r in _oedit.to_dict("records") if r["Assign"] and r["Status"] == "Proposed"]
+
+        a1, a2 = st.columns(2)
+        with a1:
+            if st.button(f"Assign {len(_pairs)} stone(s) to orders", type="primary", disabled=not _pairs,
+                         key="orders_assign", **_STRETCH):
+                try:
+                    _ares = assign_orders(_pairs)
+                except Exception as e:
+                    logger.exception("Order assignment failed")
+                    st.error(f"Could not assign: {str(e)[:300]}")
+                else:
+                    _msg = f"Assigned {_ares['assigned']} stone(s) as {ORDER_STATUS_ASSIGNED} / {STOCK_STATUS_ASSIGNED}."
+                    _bad = _ares["skipped"] + [(c, "", str(col)) for c, col in _ares["conflicts"]]
+                    if _bad:
+                        _msg += f" Not assigned ({len(_bad)}): " + "; ".join(
+                            f"{o} {('→ ' + c) if c else ''} ({w})" for o, c, w in _bad[:4]) + ("…" if len(_bad) > 4 else "")
+                    st.session_state["orders_flash"] = ("warning" if _bad else "success", _msg)
+                    st.session_state["orders_gen"] = st.session_state.get("orders_gen", 0) + 1
+                    st.rerun()
+        with a2:
+            _exp = _plan_o.drop(columns=["Assign"]).rename(columns={"Stone": "Assigned certificate"})
+            st.download_button(
+                "Download order list with assigned certificates", data=df_to_xlsx_bytes(_exp, "Orders"),
+                file_name=f"Orders_assigned_{date.today().isoformat()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", **_STRETCH,
+            )
+
+    _inv_o = load_all_inventory()
+    _held = _inv_o[_col(_inv_o, ORDER_COL) != ""] if not _inv_o.empty else _inv_o
+    with st.expander(f"Stones already assigned to orders ({len(_held)})"):
+        if _held.empty:
+            st.caption("None yet.")
+        else:
+            st.dataframe(
+                _held[[c for c in [ORDER_COL, "Certificate Number", "SHAPE AND CUT", "CARAT WEIGHT", "COLOR GRADE",
+                                   "CLARITY GRADE", "Order Status", "Stock Status", "Order Assigned On",
+                                   "FGI Item Number", "Price Per Carat", "Price For stone"] if c in _held.columns]],
+                hide_index=True, **_STRETCH,
+            )
+            st.caption("To release an order from a stone, clear its Assigned Order # in Edit records and save.")
 
 st.caption("Certified Stone Inventory · FGI")
