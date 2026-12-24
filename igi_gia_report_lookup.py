@@ -26,6 +26,7 @@ Revision notes (vs. previous version)
     (IGI lab-grown -> LCD 5L tier, GIA -> GIA Cert sheet); see "Pricing codes" tab.
   * Price For stone = $/ct x carat, kept in step automatically; Orders tab allocates customer orders to
     unassigned stones (one order number -> one stone, enforced in storage).
+  * Redesigned UI: Inventory opens first, slim top bar, column presets, numeric sorting, full-width layout.
   * Dead Playwright code and Streamlit-compat fallbacks removed
     (requires a Streamlit version with st.dialog and dataframe selection).
 """
@@ -78,12 +79,55 @@ _STRETCH = _stretch_kwargs()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("stone_inventory")
 
+APP_CSS = '''
+<style>
+/* ---- use the whole window; trim Streamlit's generous default padding ---- */
+[data-testid="stMainBlockContainer"], .block-container {
+    padding: 1.0rem 1.5rem 2rem 1.5rem !important; max-width: 100% !important;
+}
+header[data-testid="stHeader"] { background: transparent; }
+footer, [data-testid="stFooter"] { visibility: hidden; height: 0; }
+[data-testid="stVerticalBlock"] { gap: 0.7rem; }
+
+/* ---- top bar ---- */
+.fgi-topbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+              padding: 0 0 0.7rem 0; margin-bottom: 0.4rem; border-bottom: 1px solid rgba(128,128,128,.25); }
+.fgi-title { font-size: 1.4rem; font-weight: 650; letter-spacing: .2px; line-height: 1.2; }
+.fgi-sub   { font-size: .8rem; opacity: .65; margin-top: .1rem; }
+.fgi-kpis  { display: flex; gap: .6rem; flex-wrap: wrap; }
+.fgi-kpi   { border: 1px solid rgba(128,128,128,.28); border-radius: 10px; padding: .3rem .85rem; min-width: 96px; }
+.fgi-kpi b { display: block; font-size: 1.2rem; line-height: 1.25; }
+.fgi-kpi span { font-size: .68rem; text-transform: uppercase; letter-spacing: .6px; opacity: .65; }
+
+/* ---- tabs ---- */
+[data-baseweb="tab-list"] { gap: .2rem; border-bottom: 1px solid rgba(128,128,128,.25); }
+button[data-baseweb="tab"] { padding: .55rem 1rem; font-weight: 600; }
+
+/* ---- cards, tables, buttons ---- */
+[data-testid="stMetric"] { border: 1px solid rgba(128,128,128,.25); border-radius: 10px; padding: .45rem .8rem; }
+[data-testid="stMetricValue"] { font-size: 1.3rem; }
+[data-testid="stDataFrame"], [data-testid="stDataEditor"] { border: 1px solid rgba(128,128,128,.25); border-radius: 10px; overflow: hidden; }
+[data-testid="stExpander"] { border-radius: 10px; }
+.stButton > button, .stDownloadButton > button, [data-testid="stLinkButton"] a { border-radius: 8px; }
+label[data-testid="stWidgetLabel"] p { font-size: .78rem; opacity: .75; }
+
+/* ---- smaller screens ---- */
+@media (max-width: 900px) {
+    [data-testid="stMainBlockContainer"], .block-container { padding: .6rem .7rem 1.5rem .7rem !important; }
+    .fgi-title { font-size: 1.15rem; }
+    .fgi-kpi { min-width: 78px; padding: .25rem .6rem; }
+    button[data-baseweb="tab"] { padding: .45rem .6rem; font-size: .85rem; }
+}
+</style>
+'''
+
 st.set_page_config(
-    page_title="Certified Stone Inventory",
+    page_title="FGI · Certified Stone Inventory",
     page_icon="◆",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="collapsed",
 )
+st.markdown(APP_CSS, unsafe_allow_html=True)
 
 # -------------------------------------------------
 # Optional password gate  ([auth] password = "..." in secrets)
@@ -309,7 +353,7 @@ def read_capped(resp: requests.Response, max_bytes: int) -> bytes:
 
 
 # -------------------------------------------------
-# Excel export helpers (formula-injection safe)
+# Excel export helpers (formula-injection safe, links clickable)
 # -------------------------------------------------
 def _xl_safe(v: Any) -> Any:
     if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
@@ -343,6 +387,7 @@ def df_to_xlsx_bytes(df: pd.DataFrame, sheet_name: str = "Inventory") -> bytes:
                     cell.font = link_font
             ws.column_dimensions[ws.cell(1, ci).column_letter].width = 14
     return buf.getvalue()
+
 
 # -------------------------------------------------
 # Database layer: Google Sheets (preferred) + SQLite fallback
@@ -1007,7 +1052,7 @@ def add_derived_changes(changes: Changes, original: pd.DataFrame) -> Changes:
 
 
 # -------------------------------------------------
-# Inventory helpers (unchanged)
+# Inventory helpers
 # -------------------------------------------------
 def _parse_carat(val) -> float:
     try:
@@ -1272,7 +1317,7 @@ def backup_certificate_pdf_to_drive(cert: str, cert_link: str = "") -> Dict[str,
 
 
 # -------------------------------------------------
-# Video links
+# Video and image links
 # -------------------------------------------------
 def _read_head(resp: requests.Response, n: int) -> bytes:
     buf = bytearray()
@@ -1354,7 +1399,7 @@ def download_and_upload_video_to_drive(cert: str, url: str) -> Dict[str, Any]:
                     return {"success": False, "error": f"Video exceeds {MAX_VIDEO_BYTES // (1024 * 1024)} MB limit"}
                 tmp.write(chunk)
             tmp.seek(0)
-            return upload_fileobj_to_drive(f"{cert}_video{ext}", tmp, ct if "video" in ct else "video/mp4")
+            return upload_fileobj_to_drive(f"{_safe_name(cert)}_video{ext}", tmp, ct if "video" in ct else "video/mp4")
     except UnsafeURL as e:
         return {"success": False, "error": f"Blocked: {e}"}
     except Exception as e:
@@ -1364,9 +1409,9 @@ def download_and_upload_video_to_drive(cert: str, url: str) -> Dict[str, Any]:
 
 def save_video_urls(pairs: List[tuple], try_drive_backup: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    pairs: list of (certificate_number, video_url)
-    Updates inventory Video URL (new URL replaces the old); optionally backs up
-    direct videos to Drive. Returns (per-item results, upsert result).
+    pairs: list of (certificate_number, url). Image links go to "Image URL", others to "Video URL"
+    (a new link replaces the old); direct videos are optionally backed up to Drive.
+    Returns (per-item results, upsert result).
     """
     results: List[Dict[str, Any]] = []
     existing = load_all_inventory()
@@ -1375,7 +1420,7 @@ def save_video_urls(pairs: List[tuple], try_drive_backup: bool = True) -> Tuple[
         for r in existing.to_dict("records"):
             existing_map[_s(r["Certificate Number"])] = r
 
-    to_upsert = []
+    to_upsert: Dict[str, Dict[str, Any]] = {}
     for cert, url in pairs:
         cert, url = str(cert).strip(), str(url).strip()
         if not _valid_cert(cert) or not url:
@@ -1383,7 +1428,7 @@ def save_video_urls(pairs: List[tuple], try_drive_backup: bool = True) -> Tuple[
         if not url.lower().startswith(("http://", "https://")):
             results.append({"Certificate Number": cert, "Video URL": url, "backup": "rejected (not an http/https URL)"})
             continue
-        row = dict(existing_map.get(cert) or empty_inventory_row(cert, infer_lab(cert)))
+        row = to_upsert.get(cert) or dict(existing_map.get(cert) or empty_inventory_row(cert, infer_lab(cert)))
         if cert not in existing_map:
             row["Status"] = "Media only"
         row["Certificate Number"] = cert
@@ -1405,10 +1450,10 @@ def save_video_urls(pairs: List[tuple], try_drive_backup: bool = True) -> Tuple[
                 info.update(backup="failed", note=up.get("error", ""))
         else:
             info["backup"] = "link saved (Drive not configured or disabled)"
-        to_upsert.append(row)
+        to_upsert[cert] = row
         results.append(info)
 
-    res = upsert_rows(to_upsert) if to_upsert else {"inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0, "warning": None}
+    res = upsert_rows(list(to_upsert.values())) if to_upsert else {"inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0, "warning": None}
     return results, res
 
 
@@ -1460,11 +1505,18 @@ def render_certificate_preview(cert: str, cert_link: str = ""):
     with c1:
         do_backup = st.button("Save PDF copy", key=f"prev_bak_{cert}", disabled=not _has_gdrive_folder())
     with c2:
-        if link:
+        if _clean_url(link):
             st.link_button("Open report", link, **_STRETCH)
     with c3:
-        if backup_link:
+        if _clean_url(backup_link):
             st.link_button("Saved copy", backup_link, **_STRETCH)
+    m1, m2 = st.columns(2)
+    with m1:
+        if _clean_url(_v("Video URL", "")):
+            st.link_button("Watch video", _v("Video URL", ""), **_STRETCH)
+    with m2:
+        if _clean_url(_v("Image URL", "")):
+            st.link_button("View image", _v("Image URL", ""), **_STRETCH)
 
     if do_backup and _has_gdrive_folder():
         with st.spinner("Saving certificate…"):
@@ -1547,7 +1599,7 @@ def render_inventory_subtotals(df: pd.DataFrame, title: str = "Subtotals", expan
 init_db()
 
 # -------------------------------------------------
-# Helper functions (unchanged)
+# Helper functions
 # -------------------------------------------------
 
 def clean_report_number(raw: str) -> str:
@@ -1770,10 +1822,10 @@ def apply_grading_fields_from_text(result: Dict[str, Any], text: str) -> Dict[st
             break
 
     quality = r"(IDEAL|EXCELLENT|VERY GOOD|GOOD|FAIR|POOR)"
-    for field, label in (("CUT", r"CUT\s+GRADE"), ("POLISH", r"POLISH"), ("SYMMETRY", r"SYMMETRY")):
+    for fld, label in (("CUT", r"CUT\s+GRADE"), ("POLISH", r"POLISH"), ("SYMMETRY", r"SYMMETRY")):
         m = re.search(rf"\b{label}{_SEP}{quality}", text_upper)
         if m:
-            result[field] = m.group(1).title()
+            result[fld] = m.group(1).title()
     m = re.search(rf"\bFLUORESCENCE{_SEP}(NONE|FAINT|MEDIUM|STRONG|VERY STRONG)", text_upper)
     if m:
         result["FLUORESCENCE"] = m.group(1).title()
@@ -2101,7 +2153,7 @@ def parse_color_grade(text_upper: str) -> Optional[str]:
 # -------------------------------------------------
 # Smart inventory search
 #   parse_query()    -> understands trade shorthand, ranges, lists, negation
-#   smart_filter()   -> applies it (same signature as before)
+#   smart_filter()   -> applies it
 #   describe_query() -> "Understood as: ..." chips shown under the search box
 #   suggest_terms()  -> "Did you mean ...?" when a word matches nothing
 # -------------------------------------------------
@@ -2141,6 +2193,7 @@ SEARCH_HELP = (
     "• Colour: F, D-F, DEF, 'color G'   • Clarity: VS1, VS (VS1+VS2), VS1-SI1, VS+ (VS or better)\n"
     "• Process/lab: cvd, hpht, igi, gia   • Grades: 3EX\n"
     "• Price: under $5000, $2k-4k, >$1000   • Media: video, 'no video'\n"
+    "• Orders: unassigned / available, assigned, or an order number like FRD-T5Q4\n"
     "• Dates: today, yesterday, last 7 days, this month, 2026-11-01..2026-11-05 (start with updated / shipped to change the field)\n"
     "• Certificates: paste several (LG123, LG456) to match any   • Exclude: -hpht   • Exact phrase: \"in vault\""
 )
@@ -2237,8 +2290,8 @@ class ParsedQuery:
     def is_empty(self) -> bool:
         return not any([
             self.certs, self.carat, self.price, self.shapes, self.colors, self.clarities,
-            self.processes, self.labs, self.three_ex, self.has_video is not None, self.unassigned is not None, self.date_range,
-            self.phrases, self.terms, self.negatives,
+            self.processes, self.labs, self.three_ex, self.has_video is not None, self.unassigned is not None,
+            self.date_range, self.phrases, self.terms, self.negatives,
         ])
 
 
@@ -2304,7 +2357,7 @@ def parse_query(query: str) -> ParsedQuery:
             continue
         _set_date(m.group(1), d1, d2)
     for m in take(rf"\b(?:{_fld}\s+)?(TODAY|YESTERDAY|THIS\s+WEEK|THIS\s+MONTH|LAST\s+MONTH|LAST\s+(\d+)\s+(DAY|WEEK|MONTH)S?)\b"):
-        phrase = re.sub(r"\s+", " ", m.group(2)).title()
+        phrase = re.sub(r"\s+", " ", m.group(2)).capitalize()
         rng = date_preset_range(phrase)
         if rng is None and m.group(3):
             n, unit, today = int(m.group(3)), m.group(4), date.today()
@@ -2381,6 +2434,7 @@ def parse_query(query: str) -> ParsedQuery:
         pq.colors.append(m.group(1) or m.group(2))
     for m in take(r"\b([D-Z])\s*-\s*([D-Z])\b"):
         pq.colors += _color_span(m.group(1), m.group(2))
+
     def _color_group(m):
         s = m.group(1)
         consecutive = all(ord(s[i + 1]) - ord(s[i]) == 1 for i in range(len(s) - 1))
@@ -2513,10 +2567,6 @@ def smart_filter(df: pd.DataFrame, query: str) -> pd.DataFrame:
     if df is None or df.empty or not query or not query.strip():
         return df
     return apply_query(df, parse_query(query))
-
-
-def _fmt(v: float) -> str:
-    return "∞" if v == float("inf") else (f"{v:.2f}")
 
 
 def describe_query(pq: ParsedQuery) -> List[str]:
@@ -2668,6 +2718,12 @@ def _group_start(starts: List[Tuple[int, str]], col: int) -> Optional[str]:
         if c <= col:
             name = n
     return name
+
+
+def _cut_floor(text: Any) -> Optional[int]:
+    """Lowest grade named in a sheet cell: 'Very Good' -> 3, 'Good to very good' -> 2, 'Excellent' -> 4."""
+    found = re.findall(r"VERY GOOD|GOOD|EXCELLENT|IDEAL|FAIR|POOR", str(text or "").upper())
+    return min(_CUT_RANK[f] for f in found) if found else None
 
 
 def _parse_lcd_sheet(ws, out: Dict[str, Any]) -> None:
@@ -2861,12 +2917,6 @@ def _clarity_group(c: str) -> int:
     if c.startswith("SI"):
         return 1
     return 0
-
-
-def _cut_floor(text: Any) -> Optional[int]:
-    """Lowest grade named in a sheet cell: 'Very Good' -> 3, 'Good to very good' -> 2, 'Excellent' -> 4."""
-    found = re.findall(r"VERY GOOD|GOOD|EXCELLENT|IDEAL|FAIR|POOR", str(text or "").upper())
-    return min(_CUT_RANK[f] for f in found) if found else None
 
 
 def _effective_cut_rank(cut: str, pol: str, sym: str) -> Optional[int]:
@@ -3125,13 +3175,13 @@ def plan_to_changes(plan: pd.DataFrame, overwrite: bool = False) -> Changes:
     return changes
 
 
-
 # -------------------------------------------------
 # Customer orders -> stone allocation
 #
 #   1. read the order sheet (upload .xlsx/.csv, or a Google Sheet set in secrets [orders])
 #   2. for each open order pick ONE unassigned stone: same shape, carat in [ordered, ordered + 0.09],
-#      same lab, and (optionally) grades that meet or beat the order
+#      same lab, and (optionally) grades that meet or beat the order. An order that names a certificate
+#      gets exactly that certificate.
 #   3. assign: the order number goes on the stone with Order Status = Supplied, Stock Status = In Stock
 #
 # One order number can sit on only one stone, and a stone carries only one order
@@ -3566,25 +3616,116 @@ def _clear_cert_input() -> None:
 
 
 # -------------------------------------------------
+# Inventory view helpers (column presets, number formatting, top bar)
+# -------------------------------------------------
+INVENTORY_VIEWS: Dict[str, Optional[List[str]]] = {
+    "Essential": [
+        "Certificate Number", "Lab", "SHAPE AND CUT", "CARAT WEIGHT", "COLOR GRADE", "CLARITY GRADE",
+        "CUT", "POLISH", "SYMMETRY", "FLUORESCENCE", "FGI Item Number", "Price Per Carat", "Price For stone",
+        "Assigned Order #", "CERTIFICATE LINK", "Video URL", "Image URL",
+    ],
+    "Grading": [
+        "Certificate Number", "Lab", "DESCRIPTION", "SHAPE AND CUT", "CARAT WEIGHT", "COLOR GRADE", "CLARITY GRADE",
+        "MEASUREMENTS", "CUT", "POLISH", "SYMMETRY", "FLUORESCENCE", "Process",
+    ],
+    "Pricing": [
+        "Certificate Number", "SHAPE AND CUT", "CARAT WEIGHT", "COLOR GRADE", "CLARITY GRADE",
+        "FGI Item Number", "Price Per Carat", "Price For stone", "Comment",
+    ],
+    "Orders & stock": [
+        "Certificate Number", "SHAPE AND CUT", "CARAT WEIGHT", "COLOR GRADE", "CLARITY GRADE",
+        "Assigned Order #", "Order Status", "Stock Status", "Order Assigned On", "For stock or Customer",
+        "Current Location/Status", "Production Order #, if for stock", "Date Shipped from India",
+    ],
+    "Links & media": [
+        "Certificate Number", "SHAPE AND CUT", "CARAT WEIGHT", "CERTIFICATE LINK",
+        "Certificate PDF Backup Drive Link", "Video URL", "Video Backup Drive Link", "Image URL",
+    ],
+    "All columns": None,
+}
+
+# column -> (header shown, width)
+DISPLAY_LABELS: Dict[str, Tuple[str, str]] = {
+    "Certificate Number": ("Certificate", "medium"), "Lab": ("Lab", "small"), "DESCRIPTION": ("Description", "medium"),
+    "SHAPE AND CUT": ("Shape", "medium"), "CARAT WEIGHT": ("Carat", "small"), "COLOR GRADE": ("Colour", "small"),
+    "CLARITY GRADE": ("Clarity", "small"), "MEASUREMENTS": ("Measurements", "medium"), "CUT": ("Cut", "small"),
+    "POLISH": ("Polish", "small"), "SYMMETRY": ("Symmetry", "small"), "FLUORESCENCE": ("Fluor.", "small"),
+    "Process": ("Process", "small"), "FGI Item Number": ("Item code", "medium"), "Price Per Carat": ("$/ct", "small"),
+    "Price For stone": ("Stone $", "small"), "Assigned Order #": ("Order #", "medium"),
+    "Order Status": ("Order status", "small"), "Stock Status": ("Stock", "small"), "Order Assigned On": ("Assigned on", "small"),
+    "For stock or Customer": ("Stock / customer", "medium"), "Current Location/Status": ("Location", "medium"),
+    "Production Order #, if for stock": ("Production order", "medium"), "Date Shipped from India": ("Shipped", "small"),
+    "Comment": ("Comment", "large"), "Status": ("Lookup status", "small"),
+    "Notes": ("Notes", "medium"), "date_added": ("Added", "small"), "last_updated": ("Updated", "small"),
+}
+
+
+def _text_column(label: str, width: str = "medium", pinned: bool = False):
+    try:
+        return st.column_config.TextColumn(label, width=width, pinned=pinned)
+    except TypeError:                         # older Streamlit has no pinned columns
+        return st.column_config.TextColumn(label, width=width)
+
+
+def build_inventory_display(view: pd.DataFrame, columns: List[str]) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    The table the user sees: chosen columns, short headers, links as hyperlinks, and carat / prices as real numbers
+    (so they sort numerically - as text, "10.00 ct" would sort before "2.00 ct"). Display only; stored data is unchanged.
+    """
+    cols = [c for c in columns if c in view.columns]
+    d = view[cols].copy()
+    for c in LINK_LABELS:
+        if c in d.columns:
+            d[c] = d[c].map(_clean_url)                           # blank anything that is not an http(s) link
+    if "CARAT WEIGHT" in d.columns:
+        d["CARAT WEIGHT"] = d["CARAT WEIGHT"].map(lambda v: _parse_carat(v) or None).astype("float64")
+    for c in ("Price Per Carat", "Price For stone"):
+        if c in d.columns:
+            d[c] = d[c].map(lambda v: _parse_money(v) or None).astype("float64")
+    cfg: Dict[str, Any] = {}
+    for c in cols:
+        if c in LINK_LABELS:
+            continue
+        label, width = DISPLAY_LABELS.get(c, (c, "medium"))
+        if c == "CARAT WEIGHT":
+            cfg[c] = st.column_config.NumberColumn(label, format="%.2f", width=width)
+        elif c in ("Price Per Carat", "Price For stone"):
+            cfg[c] = st.column_config.NumberColumn(label, format="$%.2f", width=width)
+        else:
+            cfg[c] = _text_column(label, width, pinned=(c == "Certificate Number"))
+    cfg.update(link_columns_config(cols))
+    return d, cfg
+
+
+def render_topbar(df: pd.DataFrame) -> None:
+    """Title and headline numbers in one slim bar (all values are our own integers / fixed words)."""
+    n = 0 if df is None else len(df)
+    free = len(available_stones(df)) if n else 0
+    kpis = [("Stones", f"{n:,}"), ("Added today", f"{count_added_today(df):,}"),
+            ("Available", f"{free:,}"), ("Storage", "Sheets" if use_gsheets() else "Local")]
+    chips = "".join(f'<div class="fgi-kpi"><b>{v}</b><span>{k}</span></div>' for k, v in kpis)
+    st.markdown(
+        '<div class="fgi-topbar"><div><div class="fgi-title">Certified Stone Inventory</div>'
+        '<div class="fgi-sub">FGI · Certificates · Pricing · Orders</div></div>'
+        f'<div class="fgi-kpis">{chips}</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+# -------------------------------------------------
 # Streamlit UI
 # -------------------------------------------------
-st.markdown("## Certified Stone Inventory")
-st.caption("FGI · Certificate lookup and inventory")
+_stats_df = load_all_inventory()
+render_topbar(_stats_df)
 
-with st.sidebar:
-    st.markdown("**Overview**")
-    _stats_df = load_all_inventory()
-    st.metric("Total certificates", len(_stats_df))
-    st.metric("Added today", count_added_today(_stats_df))
-    st.caption("Storage: Google Sheets" if use_gsheets() else "Storage: local SQLite (not shared)")
-
-tab_add, tab_all, tab_edit, tab_video, tab_price, tab_orders = st.tabs([
-    "Add certificates",
+# Inventory is the first tab, so it is what opens by default
+tab_all, tab_add, tab_orders, tab_edit, tab_price, tab_video = st.tabs([
     "Inventory",
-    "Edit records",
-    "Media links",
-    "Pricing codes",
+    "Add certificates",
     "Orders",
+    "Edit records",
+    "Pricing codes",
+    "Media links",
 ])
 
 # =========================================================
@@ -3706,26 +3847,29 @@ with tab_add:
         )
 
 # =========================================================
-# TAB 2 – All Inventory
+# TAB 1 (default) – Inventory
 # =========================================================
 with tab_all:
     df_all = load_all_inventory()
 
-    t1, t2, t3, t4 = st.columns([3, 1, 1.3, 1.3])
+    # ---- one toolbar row: search · columns view · lab · date ----
+    t1, t2, t3, t4, t5 = st.columns([4, 1.5, 1.0, 1.5, 1.4], gap="small")
     with t1:
         search_q = st.text_input(
             "Search", value="",
-            placeholder="Try: round 1.5ct F VS1  ·  oval 2-3ct D-F VS+ cvd  ·  emerald -hpht  ·  LG6123, LG6987",
-            label_visibility="collapsed", key="inventory_search",
-            help=SEARCH_HELP,
+            placeholder="Try: round 1.5ct F VS1  ·  oval 2-3ct D-F VS+ cvd  ·  emerald -hpht  ·  unassigned  ·  LG6123, LG6987",
+            key="inventory_search", help=SEARCH_HELP,
         )
     with t2:
-        filter_lab = st.selectbox("Lab", ["All", "IGI", "GIA", "Unknown"], key="lab_filter", label_visibility="collapsed")
+        _preset = st.selectbox("Columns", list(INVENTORY_VIEWS), key="inv_view",
+                               help="Which columns to show. Fine-tune them, or the table height, in the sidebar (top-left arrow).")
     with t3:
-        date_preset = st.selectbox("Date range", DATE_PRESETS, key="date_preset", label_visibility="collapsed")
+        filter_lab = st.selectbox("Lab", ["All", "IGI", "GIA", "Unknown"], key="lab_filter")
     with t4:
+        date_preset = st.selectbox("Date", DATE_PRESETS, key="date_preset")
+    with t5:
         date_field_label = st.selectbox(
-            "Date field", list(DATE_FIELDS), key="date_field", label_visibility="collapsed",
+            "Date field", list(DATE_FIELDS), key="date_field",
             help="Which date the range applies to: when the record was added, last updated, or shipped from India.",
         )
 
@@ -3741,15 +3885,21 @@ with tab_all:
     else:
         _drange = date_preset_range(date_preset)
 
-    if _drange:
-        _lo, _hi = min(_drange), max(_drange)
-        st.caption(f"{date_field_label}: {_lo}" if _lo == _hi else f"{date_field_label}: {_lo} → {_hi}")
-    _pq = parse_query(search_q) if search_q.strip() else None
-    if _pq is not None and not _pq.is_empty:
-        st.caption("Understood as: " + "  ·  ".join(describe_query(_pq)))
-    if _pq is not None and _pq.ignored:
-        st.caption("Ignored: " + ", ".join(_pq.ignored))
+    # ---- display settings live in the sidebar so the main window is all table ----
+    _preset_cols = INVENTORY_VIEWS[_preset] or list(INVENTORY_COLUMNS)
+    with st.sidebar:
+        st.markdown("**Inventory display**")
+        _max_h = st.slider("Max table height (px)", 360, 1400, 780, 20, key="inv_max_h",
+                           help="The table is as tall as its rows, up to this limit. Use the table's full-screen icon for the biggest view.")
+        _custom_cols = st.multiselect("Columns", options=list(INVENTORY_COLUMNS),
+                                      default=[c for c in _preset_cols if c in INVENTORY_COLUMNS], key=f"inv_cols_{_preset}")
+        st.caption("Storage: Google Sheets" if use_gsheets() else "Storage: local database (not shared with others)")
+    _shown_cols = [c for c in INVENTORY_COLUMNS if c in _custom_cols] or _preset_cols
+    if "Certificate Number" not in _shown_cols:
+        _shown_cols = ["Certificate Number"] + _shown_cols
 
+    # ---- filters ----
+    _pq = parse_query(search_q) if search_q.strip() else None
     view = df_all.copy()
     if filter_lab != "All" and not view.empty:
         view = view[view["Lab"] == filter_lab]
@@ -3758,14 +3908,18 @@ with tab_all:
     if search_q.strip() and not view.empty:
         view = smart_filter(view, search_q)
 
-    list_cols = [c for c in INVENTORY_COLUMNS if c in view.columns]
-    display_df = view[list_cols].copy() if list_cols else view.copy()
-    for url_col in LINK_LABELS:
-        if url_col in display_df.columns:
-            display_df[url_col] = display_df[url_col].map(_clean_url)       # blank anything that is not an http(s) link
-    col_config = link_columns_config(display_df.columns)
+    # ---- one status line: how many, and how the search was understood ----
+    _bits = [f"**{len(view):,}** of {len(df_all):,} stones"]
+    if _drange:
+        _lo, _hi = min(_drange), max(_drange)
+        _bits.append(f"{date_field_label}: {_lo}" if _lo == _hi else f"{date_field_label}: {_lo} → {_hi}")
+    if _pq is not None and not _pq.is_empty:
+        _bits.append("Understood as: " + " · ".join(describe_query(_pq)))
+    if _pq is not None and _pq.ignored:
+        _bits.append("Ignored: " + ", ".join(_pq.ignored))
+    st.caption("  ·  ".join(_bits))
 
-    render_inventory_subtotals(view, title=f"{len(view)}/{len(df_all)} shown")
+    render_inventory_subtotals(view, title="Summary")
     if view.empty:
         st.info("No matching records.")
         if _pq is not None:
@@ -3773,53 +3927,54 @@ with tab_all:
             if _tips:
                 st.caption("Did you mean: " + "; ".join(_tips) + "?")
     else:
+        display_df, col_config = build_inventory_display(view, _shown_cols)
+        _h = int(min(max(35 * (len(display_df) + 1) + 3, 180), _max_h))      # fits few rows snugly, grows to the limit
         event = st.dataframe(
-            display_df, hide_index=True, height=600,
+            display_df, hide_index=True, height=_h,
             on_select="rerun", selection_mode="single-row",
             key="inventory_table_select", column_config=col_config or None, **_STRETCH,
         )
         maybe_open_preview("inv_preview_cert", event.selection.rows if event else [], view)
 
-        e1, e2 = st.columns(2)
-        with e1:
+        # ---- actions under the table ----
+        n_view, max_zip = len(view), 80
+        zip_key = "|".join(view["Certificate Number"].astype(str).head(max_zip))
+        x1, x2, x3, x4 = st.columns([1.3, 1.5, 1.3, 4], gap="small")
+        with x1:
             export = view.drop(columns=[c for c in ["Lab", "Status", "Notes"] if c in view.columns], errors="ignore")
             st.download_button(
-                "Export Excel",
-                data=df_to_xlsx_bytes(export, "Inventory"),
+                "Export Excel", data=df_to_xlsx_bytes(export, "Inventory"),
                 file_name="Filtered_Inventory.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                **_STRETCH,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", **_STRETCH,
             )
-        with e2:
-            n_view = len(view)
-            max_zip = 80
-            zip_key = "|".join(view["Certificate Number"].astype(str).head(max_zip))
-            st.caption(f"Certificate PDFs for current filter ({min(n_view, max_zip)} max per run)")
-            if st.button("Prepare certificate ZIP", key="prep_cert_zip", disabled=n_view == 0, **_STRETCH):
+        with x2:
+            if st.button("Prepare certificate ZIP", key="prep_cert_zip", disabled=n_view == 0,
+                         help=f"Downloads the lab PDFs for the stones shown (up to {max_zip} per run) into one ZIP.", **_STRETCH):
                 with st.spinner(f"Downloading up to {min(n_view, max_zip)} certificate PDF(s)…"):
                     zip_bytes, zip_logs = build_certificates_zip(view, max_files=max_zip)
                 st.session_state.update(
                     cert_zip_bytes=zip_bytes, cert_zip_logs=zip_logs, cert_zip_key=zip_key,
                     cert_zip_name=f"Certificates_{date.today().isoformat()}.zip",
                 )
-
-            zip_ready = st.session_state.get("cert_zip_key") == zip_key
-            logs = st.session_state.get("cert_zip_logs") or []
+        zip_ready = st.session_state.get("cert_zip_key") == zip_key
+        logs = st.session_state.get("cert_zip_logs") or []
+        with x3:
             if zip_ready and st.session_state.get("cert_zip_bytes"):
                 st.download_button(
                     "Download ZIP", data=st.session_state["cert_zip_bytes"],
                     file_name=st.session_state.get("cert_zip_name") or "Certificates.zip",
                     mime="application/zip", key="dl_cert_zip", **_STRETCH,
                 )
-                ok_n = sum(1 for x in logs if x.get("Status") == "OK")
-                st.caption(f"ZIP ready: {ok_n}/{len(logs)} PDF(s) included")
+        with x4:
+            if zip_ready and st.session_state.get("cert_zip_bytes"):
+                st.caption(f"ZIP ready: {sum(1 for x in logs if x.get('Status') == 'OK')}/{len(logs)} PDF(s) included")
             elif zip_ready and logs:
                 st.warning("No PDFs could be downloaded for this filter (lab block or missing files).")
             elif st.session_state.get("cert_zip_key"):
                 st.caption("The filter changed since the ZIP was prepared — prepare it again.")
-            if zip_ready and logs:
-                with st.expander("Download log"):
-                    st.dataframe(pd.DataFrame(logs), hide_index=True, **_STRETCH)
+        if zip_ready and logs:
+            with st.expander("ZIP download log"):
+                st.dataframe(pd.DataFrame(logs), hide_index=True, **_STRETCH)
 
 # =========================================================
 # TAB 3 – Edit editable fields
@@ -4143,5 +4298,3 @@ with tab_orders:
                 hide_index=True, **_STRETCH,
             )
             st.caption("To release an order from a stone, clear its Assigned Order # in Edit records and save.")
-
-st.caption("Certified Stone Inventory · FGI")
