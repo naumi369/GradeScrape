@@ -1934,6 +1934,21 @@ _SHAPE_WORDS = {
 }
 
 
+_SHAPE_QUALIFIERS = {"SQUARE", "RECTANGULAR", "ELONGATED", "CUT", "CORNERED"}
+
+
+def _with_qualifiers(text: str, phrase: str) -> str:
+    """Keep the words in front of a known phrase: 'SQUARE CUSHION BRILLIANT' must not become 'CUSHION BRILLIANT'."""
+    lead: List[str] = []
+    for word in reversed(text[:text.find(phrase)].split()):
+        if word not in _SHAPE_QUALIFIERS:
+            break
+        lead.insert(0, word)
+    while lead and lead[0] == "CUT" and lead[1:2] != ["CORNERED"]:   # a stray "CUT" is not part of the name
+        lead.pop(0)
+    return " ".join(lead + [phrase])
+
+
 def parse_shape_and_cutting_style(text_upper: str) -> Optional[str]:
     """
     Extract the full shape name from lab PDF text. Searches the text that follows
@@ -1952,14 +1967,14 @@ def parse_shape_and_cutting_style(text_upper: str) -> Optional[str]:
     )
     if not m:
         hits = [p for p in KNOWN_SHAPES if p in text_upper]
-        return max(hits, key=len).title() if hits else None
+        return _with_qualifiers(text_upper, max(hits, key=len)).title() if hits else None
 
     blob = re.sub(r"\s+", " ", re.sub(r"[\n\r]+", " ", m.group(1))).strip()
     blob = re.sub(r"\s+", " ", re.sub(r"\b\d+\.?\d*\s*%?", " ", blob)).strip()
 
     hits = [p for p in KNOWN_SHAPES if p in blob]
     if hits:
-        return max(hits, key=len).title()
+        return _with_qualifiers(blob, max(hits, key=len)).title()
 
     tokens: List[str] = []
     for tok in re.findall(r"[A-Z]+", blob):
