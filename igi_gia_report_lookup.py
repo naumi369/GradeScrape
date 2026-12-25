@@ -3637,7 +3637,7 @@ INVENTORY_VIEWS: Dict[str, Optional[List[str]]] = {
     "Essential": [
         "Certificate Number", "Lab", "SHAPE AND CUT", "CARAT WEIGHT", "COLOR GRADE", "CLARITY GRADE",
         "CUT", "POLISH", "SYMMETRY", "FLUORESCENCE", "FGI Item Number", "Price Per Carat", "Price For stone",
-        "Assigned Order #", "CERTIFICATE LINK", "Video URL", "Image URL",
+        "Assigned Order #", "CERTIFICATE LINK", "Video URL", "Video Backup Drive Link", "Image URL",
     ],
     "Grading": [
         "Certificate Number", "Lab", "DESCRIPTION", "SHAPE AND CUT", "CARAT WEIGHT", "COLOR GRADE", "CLARITY GRADE",
@@ -3728,8 +3728,112 @@ def render_topbar(df: pd.DataFrame) -> None:
 
 
 # -------------------------------------------------
+# Media library sync: attach backed-up videos / photos / certificates by certificate number
+# Source: <library>/stone-list.csv   (secrets: [media] library_url = "...", auto_sync = true/false)
+# -------------------------------------------------
+MEDIA_LIBRARY_URL = "https://super-bar-1b4c.caratkings.workers.dev"
+MEDIA_SYNC_SECONDS = 300          # automatic check at most every 5 minutes while the app is in use
+MAX_CSV_BYTES = 10 * 1024 * 1024
+
+
+def _media_config() -> Tuple[str, bool]:
+    try:
+        cfg = dict(st.secrets.get("media", {}))
+    except Exception:
+        cfg = {}
+    return str(cfg.get("library_url") or MEDIA_LIBRARY_URL).rstrip("/"), bool(cfg.get("auto_sync", True))
+
+
+def _cert_key(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def parse_media_csv(text: str) -> List[Dict[str, str]]:
+    import csv
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    if not reader.fieldnames or "Certificate no." not in reader.fieldnames:
+        raise ValueError("The library list has no 'Certificate no.' column")
+    return [{k: (v or "").strip() for k, v in row.items() if k} for row in reader]
+
+
+def fetch_media_library(base: str) -> List[Dict[str, str]]:
+    host = urlparse(base).hostname or ""
+    r = safe_get(f"{base}/stone-list.csv", allowed_host_suffixes=(host,), stream=True, timeout=20)
+    if r.status_code != 200:
+        code = r.status_code
+        r.close()
+        raise ValueError(f"Library returned HTTP {code}")
+    return parse_media_csv(read_capped(r, MAX_CSV_BYTES).decode("utf-8", errors="replace"))
+
+
+def plan_media_links(rows: List[Dict[str, str]], inventory: pd.DataFrame, base: str) -> Tuple[Changes, List[str]]:
+    """
+    Work out which cells to fill. A cell is written when blank, or when it already holds a link to this library
+    (so a newer backup replaces an older one). Links put there by anyone else are left alone.
+    Returns (changes, certificate numbers in the library that are not in inventory).
+    """
+    by_key: Dict[str, Dict[str, str]] = {}
+    absolute = lambda v: urljoin(base + "/", v) if v else ""
+    for row in sorted(rows, key=lambda r: r.get("Saved on", "")):          # newest backup wins
+        key = _cert_key(row.get("Certificate no."))
+        if not key:
+            continue
+        found = by_key.setdefault(key, {})
+        photos = [p for p in re.split(r"[\s;|]+", row.get("Photo links", "")) if p]
+        backup = absolute(row.get("Backup link (online)", ""))
+        if row.get("Type", "").lower() == "photos":
+            found["Image URL"] = backup if len(photos) != 1 and backup else absolute(photos[0] if photos else "")
+        else:
+            found["Video Backup Drive Link"] = backup
+            found["Video URL"] = row.get("Original link", "")
+            if photos:
+                found["Image URL"] = absolute(photos[0])
+        if row.get("Certificate"):
+            found["Certificate PDF Backup Drive Link"] = absolute(row["Certificate"])
+
+    changes: Changes = {}
+    matched = set()
+    records = inventory.to_dict("records") if inventory is not None and not inventory.empty else []
+    for rec in records:
+        cert = _s(rec.get("Certificate Number"))
+        found = by_key.get(_cert_key(cert))
+        if found is None:
+            continue
+        matched.add(_cert_key(cert))
+        for col, new in found.items():
+            cur = _s(rec.get(col))
+            if _clean_url(new) and cur != new and (not cur or cur.startswith(base + "/")):
+                changes.setdefault(cert, {})[col] = (cur, new)
+    return changes, sorted(k for k in by_key if k not in matched)
+
+
+def sync_media_library() -> Dict[str, Any]:
+    """Read the library list and attach links. Never raises: problems come back in "error"."""
+    base, _auto = _media_config()
+    out: Dict[str, Any] = {"stones": 0, "links": 0, "unmatched": [], "error": "", "at": _now()}
+    try:
+        rows = fetch_media_library(base)
+        changes, out["unmatched"] = plan_media_links(rows, load_all_inventory(), base)
+        if changes:
+            res = update_editable_fields(changes)
+            out["stones"], out["links"] = len(changes), res["updated"]
+    except Exception as e:
+        logger.warning("Media library sync failed: %s", e)
+        out["error"] = str(e)[:200]
+    return out
+
+
+@st.cache_data(ttl=MEDIA_SYNC_SECONDS, show_spinner=False)
+def _auto_media_sync(base: str) -> Dict[str, Any]:
+    return sync_media_library()
+
+
+# -------------------------------------------------
 # Streamlit UI
 # -------------------------------------------------
+_media_base, _media_auto = _media_config()
+if _media_auto:
+    _auto_media_sync(_media_base)          # cached: really runs at most every few minutes
 _stats_df = load_all_inventory()
 render_topbar(_stats_df)
 
@@ -4079,6 +4183,23 @@ with tab_edit:
 # TAB 4 – Video links & Drive backup
 # =========================================================
 with tab_video:
+    st.markdown("##### Media library")
+    st.caption(
+        f"Backed-up videos, photos and certificate copies on {_media_config()[0]} are attached to stones by "
+        "certificate number. This runs automatically while the app is in use; use the button to run it now."
+    )
+    if st.button("Sync from library now", key="media_sync_now"):
+        with st.spinner("Reading the library…"):
+            _sync = sync_media_library()
+        if _sync["error"]:
+            st.error(f"Could not sync: {_sync['error']}")
+        else:
+            st.success(f"Attached {_sync['links']} link(s) to {_sync['stones']} stone(s).")
+            if _sync["unmatched"]:
+                with st.expander(f"{len(_sync['unmatched'])} certificate(s) in the library are not in inventory"):
+                    st.code("\n".join(_sync["unmatched"]))
+    st.divider()
+    st.markdown("##### Add links by hand")
     video_text = st.text_area(
         "Certificate number and media URL", value="", height=180,
         placeholder="One pair per line: certificate number, then a video or image URL (tab or space separated)",
